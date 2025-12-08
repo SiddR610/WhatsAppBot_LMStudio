@@ -1,4 +1,4 @@
-from db import SessionLocal, Message, init_db
+from db import SessionLocal, Message, init_db, get_user_history, get_user_stats
 import json
 from flask import Flask, request, abort
 from twilio.twiml.messaging_response import MessagingResponse
@@ -26,14 +26,14 @@ def webhook():
     incoming_msg = request.values.get("Body", "").strip()
     from_number = request.values.get("From")
     to_number = request.values.get("To")
-    wa_id = request.values.get("WaId")
+    wa_id = request.values.get("WaId") or from_number.replace("whatsapp:", "")
     message_sid = request.values.get("MessageSid")
 
-    print("=" * 50)
-    print(f"📱 FROM: {from_number}")
+    print("=" * 60)
+    print(f"📱 FROM: {from_number} | WA_ID: {wa_id}")
     print(f"💬 MSG: '{incoming_msg}'")
 
-    # --- DB: log incoming message ---
+    # --- DB: Log incoming ---
     session = SessionLocal()
     try:
         incoming = Message(
@@ -47,55 +47,68 @@ def webhook():
         )
         session.add(incoming)
         session.commit()
+        print(f"💾 Incoming message #{incoming.id} saved")
     except Exception as e:
         session.rollback()
         print(f"DB error (incoming): {e}")
-    # do not close yet if you want to reuse, or create a new one later
 
-    if not incoming_msg or not from_number:
+    if not incoming_msg:
         session.close()
         return "OK", 200
 
-    # Build messages for LM Studio
-    messages = [
-        {"role": "system", "content": "You are a helpful WhatsApp AI. Reply in UNDER 400 characters MAX. Be concise."},
-        {"role": "user", "content": incoming_msg}
-    ]
+    # 🔥 MAGIC: Load conversation HISTORY from DB
+    print("🧠 Loading conversation memory...")
+    chat_history = get_user_history(wa_id, limit=10)  # Last 10 exchanges
+    
+    # Add current message to history
+    chat_history.append({"role": "user", "content": incoming_msg})
+    
+    # Instruct model about conversation context
+    system_prompt = """You are a helpful WhatsApp AI. You have full conversation history.
+Keep replies under 400 characters. Be concise but reference past context when relevant."""
+    
+    messages = [{"role": "system", "content": system_prompt}] + chat_history[-20:]  # Last 10 exchanges max
 
-    print("🚀 Calling LM Studio...")
+    print(f"📚 History length: {len(chat_history)} messages")
+
+    # Call LM Studio with FULL CONTEXT
+    print("🚀 Calling LM Studio with memory...")
     reply_text = lm_chat(messages)
 
+    # Truncate for WhatsApp
     MAX_LEN = 500
     if len(reply_text) > MAX_LEN:
         reply_text = reply_text[:MAX_LEN] + "..."
 
-    print(f"📤 FINAL REPLY ({len(reply_text)} chars): {reply_text}")
+    print(f"🤖 REPLY ({len(reply_text)} chars): {reply_text[:100]}...")
 
-    # --- DB: log outgoing message ---
+    # --- DB: Log outgoing ---
     try:
         outgoing = Message(
             wa_id=wa_id,
-            from_number=to_number,   # from your Twilio number
-            to_number=from_number,   # user
+            from_number=to_number,
+            to_number=from_number,
             direction="out",
             body=reply_text,
-            message_sid=None,        # Twilio assigns one, but we don't have it here
         )
         session.add(outgoing)
         session.commit()
+        print(f"💾 Outgoing message #{outgoing.id} saved")
     except Exception as e:
         session.rollback()
         print(f"DB error (outgoing): {e}")
     finally:
         session.close()
 
+    # Send TwiML response
     resp = MessagingResponse()
     msg = resp.message()
     msg.body(reply_text)
-
-    print("✅ TwiML response prepared and sent")
-    print("-" * 50)
+    
+    print("✅ Memory-powered response sent!")
+    print("-" * 60)
     return str(resp)
+
 
 
 
